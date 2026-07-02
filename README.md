@@ -1,0 +1,195 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://neon.com/brand/neon-logo-dark-color.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://neon.com/brand/neon-logo-light-color.svg">
+  <img width="250px" alt="Neon Logo fallback" src="https://neon.com/brand/neon-logo-dark-color.svg">
+</picture>
+
+# Neon Auth realtime chat demo
+
+> Companion repo for the DevOps Daily posts **[Auth for a Postgres app, without a separate service](https://devops-daily.com/posts/neon-auth-without-a-separate-service)** and **[Realtime chat with auth on Next.js, Neon Auth, and WebSockets](https://devops-daily.com/posts/neon-realtime-chat-with-auth)**.
+
+A minimal full-stack realtime chat: a [Next.js](https://nextjs.org) app with [Neon Auth](https://neon.com/docs/neon-auth/overview), talking over **WebSockets** to a [Hono](https://hono.dev) server running on [Neon Functions](https://neon.com/docs/compute/functions/overview), with messages stored in [Neon](https://neon.com) Postgres via [Drizzle ORM](https://orm.drizzle.team).
+
+The point of the demo: **auth lives in the same project as the database**. Neon Auth issues the JWTs, Postgres stores the messages, and the function verifies each token against the Neon Auth JWKS before it accepts a WebSocket. There is no separate auth service to run, and the identity written to every stored row comes straight from a verified token.
+
+There is one shared chat for all signed-in users:
+
+- The **Next.js app** (deployed on Vercel) handles sign in / sign up with Neon Auth and serves chat history from Postgres.
+- The browser opens a **WebSocket directly to the Neon Function**, authenticated with a Neon Auth JWT.
+- The function verifies the JWT, stores each message in Postgres, and fans it out to every connected client across isolates using Postgres `LISTEN`/`NOTIFY`.
+
+```
+Browser ──(history)──▶ Next.js /api/messages ──▶ Postgres
+Browser ──(wss?token=JWT)──▶ Neon Function ──▶ Postgres + NOTIFY ──▶ all clients
+```
+
+## Project structure
+
+```
+with-realtime-chat/
+├── neon.ts                 # Neon policy: Neon Auth + the `chat` function
+├── drizzle.config.ts       # Drizzle Kit config
+├── .env.example            # Function environment variables
+├── src/
+│   ├── index.ts            # Hono `fetch` + WebSocket `upgrade` (the function)
+│   └── db/
+│       └── schema.ts       # Drizzle schema (messages)
+└── web/                    # Next.js app (Neon Auth + chat UI), deploy on Vercel
+    ├── .env.example        # Web environment variables
+    └── src/
+        ├── app/            # login page, chat page, /api/auth, /api/messages
+        ├── components/     # chat + shadcn/ui
+        └── lib/auth/       # Neon Auth client + server
+```
+
+## Clone the repository
+
+```bash
+npx degit neondatabase/examples/with-realtime-chat ./with-realtime-chat
+cd with-realtime-chat
+```
+
+## Install and authenticate the CLIs
+
+The Neon CLI provisions and deploys the function; the [Vercel CLI](https://vercel.com/docs/cli) is the recommended way to deploy and configure the Next.js app.
+
+```bash
+npm i -g neon vercel
+neon login
+vercel login
+```
+
+## Install dependencies
+
+```bash
+npm install          # the function
+npm install --prefix web   # the Next.js app
+```
+
+## Link your Neon project
+
+```bash
+neon link
+```
+
+If you let your agent drive this, add `--agent` to skip interactive mode.
+
+## Provision and deploy
+
+Provision the services declared in `neon.ts`:
+
+```bash
+neon deploy
+```
+
+> Note: `neon deploy` automatically runs an `env pull` that fetches the declared services' credentials and environment variables and writes them to a local `.env.local` file for development.
+
+## Apply the schema
+
+```bash
+npm run db:push
+```
+
+## Run locally
+
+Start the function (serves on `http://localhost:8787`):
+
+```bash
+neon dev
+```
+
+Allow `localhost` as a Neon Auth redirect domain so sign-in works in dev:
+
+```bash
+neon neon-auth domain allow-localhost
+```
+
+Configure the web app — copy `web/.env.example` to `web/.env.local` and fill it in:
+
+```bash
+NEON_AUTH_BASE_URL="..."                 # from .env.local
+NEON_AUTH_COOKIE_SECRET="..."            # openssl rand -base64 32
+DATABASE_URL="..."                       # from .env.local
+NEXT_PUBLIC_CHAT_WS_URL="ws://localhost:8787"   # the function's URL with ws://
+```
+
+Then run the app:
+
+```bash
+npm run dev --prefix web
+```
+
+Open `http://localhost:3000`, sign up, and open a second browser to watch messages arrive in realtime.
+
+## Test the auth path
+
+An end-to-end test in `test/integration.mjs` runs the whole auth flow against a deployed function: it checks that an unauthenticated socket is rejected (401), that a garbage token is rejected, that two clients holding a real Neon Auth JWT can exchange a message, and that the message is persisted in Postgres with the sender's verified identity.
+
+```bash
+CHAT_WS_URL="wss://<branch>-chat.compute.<region>.aws.neon.tech" npm test
+```
+
+It reads `NEON_AUTH_BASE_URL` and `DATABASE_URL` from `.env.local` (written by `neon deploy`), signs up a throwaway test user against Neon Auth, and exchanges the session for a JWT the same way the browser does. Expected output:
+
+```
+✓ no token: rejected with 401
+✓ garbage token: rejected with 401
+✓ minted a Neon Auth JWT
+✓ two authenticated clients connected
+✓ message from A reached B (user=Chat Test)
+✓ message persisted in Postgres as Chat Test
+```
+
+## Get the deployed function URL
+
+You already deployed the `chat` function in the provisioning step. Grab its invocation URL — this is your `wss://` endpoint (redeploy after changes with `neon deploy`):
+
+```bash
+neon functions get chat
+# invocation_url: https://<branch>-chat.compute.<region>.aws.neon.tech
+```
+
+## Deploy the Next.js app to Vercel
+
+Vercel is the recommended host for Next.js. Deploy from the `web/` directory:
+
+```bash
+cd web
+vercel link        # create/link a Vercel project
+```
+
+### Sync environment variables to Vercel
+
+The app needs four variables in Vercel. Add them with the CLI (run from `web/`):
+
+```bash
+vercel env add NEON_AUTH_BASE_URL production
+vercel env add NEON_AUTH_COOKIE_SECRET production    # openssl rand -base64 32
+vercel env add DATABASE_URL production
+vercel env add NEXT_PUBLIC_CHAT_WS_URL production     # wss:// form of the function URL
+```
+
+`NEXT_PUBLIC_CHAT_WS_URL` is the deployed function URL with `wss://`, e.g. `wss://<branch>-chat.compute.<region>.aws.neon.tech`. Repeat for `preview`/`development` if you want those targets too, or pull them back locally with `vercel env pull`.
+
+Then build and deploy:
+
+```bash
+vercel build --prod
+vercel deploy --prebuilt --prod
+```
+
+### Trust the Vercel domain in Neon Auth
+
+So sign-in works from your deployed app, add its origin as a Neon Auth trusted domain (from the project root):
+
+```bash
+neon neon-auth domain add https://<your-app>.vercel.app
+```
+
+## How it works
+
+- **WebSockets on Neon Functions.** Neon Functions are long-running Node.js handlers, so the function exports `{ fetch, upgrade }`: Hono serves HTTP via `fetch`, and the `ws` library handles the WebSocket handshake in `upgrade(req, socket, head)`. See `src/index.ts`.
+- **Auth over WebSockets.** Browsers can't set headers on a WebSocket, so the client passes its Neon Auth JWT as `?token=`. The function verifies it against the Neon Auth JWKS before accepting the connection.
+- **Fan-out across isolates.** Under load the runtime may run several isolates, each with its own connected clients. Each isolate `LISTEN`s on a Postgres channel; new messages are `NOTIFY`'d so every isolate broadcasts to its own sockets — making the chat genuinely shared.
+- **Reconnect.** The client reconnects with exponential backoff (re-minting a token each attempt), since serverless isolates can be evicted when idle.
+- **One way to reach Postgres.** Both the function and the Next.js app use Drizzle + `node-postgres` against the pooled `DATABASE_URL`. In the web app the pool is created once at module scope and registered with `attachDatabasePool` (`@vercel/functions`) so Vercel Fluid Compute drains idle connections before suspending the instance — reusing connections without leaking them.
